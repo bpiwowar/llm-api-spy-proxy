@@ -3,33 +3,40 @@
 # requires-python = ">=3.10,<3.14"
 # dependencies = ["nicegui>=3", "aiohttp", "zstandard"]
 # ///
-"""Proxy espion : montre ce qu'opencode envoie vraiment au modèle.
+"""Proxy espion : montre ce qu'un agent (opencode…) envoie vraiment au modèle.
 
 Un seul serveur, sur http://localhost:8765 :
-- /v1/… : le proxy. opencode -> http://localhost:8765/v1 -> Albert ou Ollama, selon
-  le nom du modèle : « albert:gpt-oss-120b » va à Albert, « ollama:gemma4:26b » à
-  Ollama (le préfixe est retiré avant l'envoi) ;
+- /v1/… : le proxy, vers n'importe quelle API compatible OpenAI. Les API en amont sont
+  nommées (--upstream NOM=URL) et choisies par le préfixe du nom du modèle :
+  « albert:gpt-oss-120b » va à l'API « albert », « ollama:gemma4:26b » à « ollama »
+  (le préfixe est retiré avant l'envoi) ;
 - / : l'interface, dans le navigateur. À gauche la liste des requêtes ; à droite, pour
   la requête choisie, ce qui est envoyé au modèle (model, messages, tools…) et ce qu'il
   renvoie, au fil de l'eau.
 
 Journal : journal/NNN-requete.json et .md (requête), NNN-reponse.txt (réponse brute).
 
-La clé d'API d'Albert est prise dans ALBERT_API_KEY, sinon dans la configuration
-globale d'opencode (~/.config/opencode/opencode.json, provider.albert.options.apiKey),
-et ajoutée aux requêtes pour Albert : opencode n'a pas besoin de la connaître. Elle
-n'est jamais affichée ni enregistrée.
+La clé d'API de l'amont NOM est prise dans NOM_API_KEY (ex. ALBERT_API_KEY), sinon dans
+la configuration globale d'opencode (provider.NOM.options.apiKey), et ajoutée aux
+requêtes : le client n'a pas besoin de la connaître. Elle n'est jamais affichée ni
+enregistrée.
 
 Usage :
     ./proxy.py
-    ./proxy.py --ollama http://autre-machine:11434
+    ./proxy.py --upstream openai=https://api.openai.com/v1 --upstream ollama=http://localhost:11434/v1
+    ./proxy.py opencode --global          # montre la config opencode à ajouter
+    ./proxy.py opencode --global --apply  # et l'écrit
 """
 
 import argparse
+import difflib
 import gzip
-import time
 import json
 import os
+import re
+import sys
+import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -292,8 +299,8 @@ class Echange:
 class Espion:
     """L'état partagé entre le proxy et toutes les pages ouvertes."""
 
-    def __init__(self, amonts: dict[str, str], port: int, cle: str) -> None:
-        self.amonts, self.port, self.cle = amonts, port, cle
+    def __init__(self, amonts: dict[str, str], port: int, cles: dict[str, str]) -> None:
+        self.amonts, self.port, self.cles = amonts, port, cles
         self.prochain = 1  # numéro de la prochaine requête
         self.vues: dict = {}
         self.echanges: dict[int, Echange] = {}
@@ -349,7 +356,8 @@ async def relais(requete: Request, chemin: str):
     )
     entetes = {k: v for k, v in requete.headers.items() if k.lower() not in SAUTE}
 
-    echange, service = None, "albert"
+    # hors chat/completions (ex. GET /v1/models) : le premier amont
+    echange, service = None, next(iter(espion.amonts))
     if requete.method == "POST" and chemin.endswith("chat/completions"):
         req = json.loads(corps)
         # « ollama:gemma4:26b » -> service ollama, modèle gemma4:26b
@@ -371,11 +379,11 @@ async def relais(requete: Request, chemin: str):
         )
         base.with_suffix(".md").write_text(en_clair(echange.num, req))
 
-    if service == "albert" and espion.cle:
-        # la clé est ajoutée ici : opencode n'a pas besoin de la connaître
+    if espion.cles.get(service):
+        # la clé est ajoutée ici : le client n'a pas besoin de la connaître
         entetes = {k: v for k, v in entetes.items() if k.lower() != "authorization"}
-        entetes["Authorization"] = f"Bearer {espion.cle}"
-    url = espion.amonts[service] + requete.url.path
+        entetes["Authorization"] = f"Bearer {espion.cles[service]}"
+    url = f"{espion.amonts[service]}/{chemin}"
     if requete.url.query:
         url += "?" + requete.url.query
     if echange is not None:
@@ -525,12 +533,12 @@ class Vue:
                 "flat round dense color=white"
             ).tooltip("Replier ou déplier la liste (l)")
             ui.label("Proxy espion").classes("text-h6")
-            with ui.label(f"localhost:{espion.port}/v1 → albert, ollama").classes(
-                "text-caption"
-            ):
+            with ui.label(
+                f"localhost:{espion.port}/v1 → {', '.join(espion.amonts)}"
+            ).classes("text-caption"):
                 ui.tooltip(", ".join(f"{s} : {u}" for s, u in espion.amonts.items()))
-            if not espion.cle:
-                ui.label("pas de clé Albert trouvée !").classes(
+            if sans_cle := [s for s in espion.amonts if not espion.cles.get(s)]:
+                ui.label(f"sans clé : {', '.join(sans_cle)}").classes(
                     "text-caption text-weight-bold"
                 )
             ui.space()
@@ -733,16 +741,24 @@ def page() -> None:
 # ---------------------------------------------------------------- démarrage
 
 
-def cle_albert() -> str:
-    """ALBERT_API_KEY, ou la clé du fournisseur albert dans la configuration d'opencode."""
-    if os.environ.get("ALBERT_API_KEY"):
-        return os.environ["ALBERT_API_KEY"]
+def cle(nom: str) -> str:
+    """NOM_API_KEY, ou la clé du fournisseur NOM dans la configuration d'opencode."""
+    var = re.sub(r"\W", "_", nom).upper() + "_API_KEY"
+    if os.environ.get(var):
+        return os.environ[var]
     try:
-        conf = json.loads((Path.home() / ".config/opencode/opencode.json").read_text())
-        cle = conf["provider"]["albert"]["options"]["apiKey"]
+        conf = json.loads(opencode_global_config().read_text())
+        valeur = conf["provider"][nom]["options"]["apiKey"]
     except (OSError, ValueError, KeyError, TypeError):
         return ""
-    return "" if cle.startswith("{env:") else cle
+    if m := re.fullmatch(r"\{env:(\w+)\}", valeur):
+        return os.environ.get(m[1], "")
+    return valeur
+
+
+def opencode_global_config() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "opencode" / "opencode.json"
 
 
 async def ouvre_session() -> None:
@@ -755,20 +771,9 @@ async def ferme_session() -> None:
     await espion.client.close()
 
 
-def main() -> None:
+def serve(args: argparse.Namespace) -> None:
     global espion
-    p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    p.add_argument("--albert", default="https://albert.api.etalab.gouv.fr")
-    p.add_argument("--ollama", default="http://localhost:11434")
-    p.add_argument("--port", type=int, default=8765)
-    p.add_argument(
-        "--sans-navigateur", action="store_true", help="ne pas ouvrir l'interface"
-    )
-    args = p.parse_args()
-    amonts = {"albert": args.albert.rstrip("/"), "ollama": args.ollama.rstrip("/")}
-    espion = Espion(amonts, args.port, cle_albert())
+    espion = Espion(args.upstreams, args.port, {n: cle(n) for n in args.upstreams})
     app.on_startup(ouvre_session)
     app.on_shutdown(ferme_session)
     ui.run(
@@ -777,11 +782,216 @@ def main() -> None:
         title="Proxy espion",
         language="fr",
         reload=False,
-        show=not args.sans_navigateur,
+        show=not args.no_browser,
         show_welcome_message=False,
         # pas de compression : le proxy doit relayer chaque morceau tout de suite
         gzip_middleware_factory=None,
     )
+
+
+# ---------------------------------------------------------------- opencode config
+
+OPENCODE_SCHEMA = "https://opencode.ai/config.json"
+# Model types (when an API gives one) that can chat
+CHAT_TYPES = {"text-generation", "image-text-to-text"}
+
+
+def get_json(url: str, key: str = "") -> dict:
+    req = urllib.request.Request(url)
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def discover_models(upstreams: dict[str, str]) -> list[str]:
+    """Chat models of every upstream (GET /models), with their prefix."""
+    models = []
+    for name, url in upstreams.items():
+        try:
+            data = get_json(url + "/models", cle(name))
+        except (OSError, ValueError) as err:
+            sys.stderr.write(f"{name} ({url}) not reachable, skipped: {err}\n")
+            continue
+        models += [
+            f"{name}:{m['id']}"
+            for m in data.get("data", [])
+            # some APIs (e.g. Albert) also list embedding, audio… models
+            if m.get("type", "text-generation") in CHAT_TYPES
+        ]
+    return models
+
+
+def opencode_config_path(args: argparse.Namespace) -> Path:
+    if args.file:
+        return Path(args.file).expanduser()
+    if args.project is not None:
+        return Path(args.project).expanduser() / "opencode.json"
+    return opencode_global_config()
+
+
+def opencode(args: argparse.Namespace) -> int:
+    """Add (or update) a provider that goes through the proxy in an opencode config."""
+    path = opencode_config_path(args)
+    before = path.read_text() if path.exists() else ""
+    try:
+        config = json.loads(before) if before.strip() else {"$schema": OPENCODE_SCHEMA}
+    except ValueError as err:
+        sys.stderr.write(
+            f"{path} is not plain JSON ({err}); comments are not supported, "
+            "edit it by hand.\n"
+        )
+        return 1
+
+    models = args.model or discover_models(args.upstreams)
+    if not models:
+        sys.stderr.write("No model to add: give some with --model.\n")
+        return 1
+    bad = [m for m in models if m.partition(":")[0] not in args.upstreams]
+    if bad:
+        prefixes = ", ".join(f"{n}:" for n in args.upstreams)
+        sys.stderr.write(f"Models must start with {prefixes}; got {bad}\n")
+        return 1
+
+    config.setdefault("provider", {})[args.provider] = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Via the spy proxy",
+        "options": {
+            "baseURL": f"http://localhost:{args.port}/v1",
+            # the proxy adds the real API keys itself
+            "apiKey": "added-by-the-proxy",
+        },
+        "models": {m: {"name": f"{m} (spy)"} for m in sorted(models)},
+    }
+    after = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+
+    if after == before:
+        sys.stdout.write(f"{path} is already up to date.\n")
+        return 0
+    sys.stdout.writelines(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"{path} (current)",
+            tofile=f"{path} (new)",
+        )
+    )
+    if not args.apply:
+        sys.stdout.write(f"\nDry run: rerun with --apply to write {path}\n")
+        return 0
+    if before:
+        backup = path.with_name(path.name + ".bak")
+        backup.write_text(before)
+        sys.stdout.write(f"\nBackup: {backup}\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(after)
+    sys.stdout.write(f"Written: {path}\n")
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+COMMANDS = ("serve", "opencode")
+DEFAULT_UPSTREAMS = {
+    "albert": "https://albert.api.etalab.gouv.fr/v1",
+    "ollama": "http://localhost:11434/v1",
+}
+
+
+def parse_upstreams(p: argparse.ArgumentParser, values: list[str] | None) -> dict:
+    if not values:
+        return dict(DEFAULT_UPSTREAMS)
+    upstreams = {}
+    for v in values:
+        name, sep, url = v.partition("=")
+        if not sep or not name or ":" in name or not url:
+            p.error(f"--upstream {v}: expected NAME=URL")
+        upstreams[name] = url.rstrip("/")
+    return upstreams
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    upstreams = argparse.ArgumentParser(add_help=False)
+    upstreams.add_argument(
+        "--upstream",
+        action="append",
+        metavar="NAME=URL",
+        help="an OpenAI-compatible API, used for models named NAME:model; URL is "
+        "its base URL, ending with /v1 or similar (repeatable; default: "
+        + " ".join(f"{n}={u}" for n, u in DEFAULT_UPSTREAMS.items())
+        + "). Its API key is read from NAME_API_KEY, or from opencode's global "
+        "config (provider.NAME.options.apiKey).",
+    )
+    upstreams.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="port of the proxy and its UI (default: %(default)s)",
+    )
+
+    p = argparse.ArgumentParser(
+        description="Spy proxy for LLM APIs: shows what an agent sends to the model.",
+        epilog="Without a command, runs 'serve'.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser(
+        "serve", parents=[upstreams], help="run the proxy and its web UI (default)"
+    )
+    s.add_argument(
+        "--no-browser", action="store_true", help="do not open the UI in a browser"
+    )
+    s.set_defaults(run=serve)
+
+    o = sub.add_parser(
+        "opencode",
+        parents=[upstreams],
+        help="add a provider going through the proxy to an opencode config",
+        description="Add a provider going through the proxy to an opencode "
+        "configuration. Shows the change only (dry run) unless --apply is given.",
+    )
+    where = o.add_mutually_exclusive_group(required=True)
+    where.add_argument(
+        "--global",
+        dest="global_",
+        action="store_true",
+        help="the global config (~/.config/opencode/opencode.json)",
+    )
+    where.add_argument(
+        "--project",
+        nargs="?",
+        const=".",
+        metavar="DIR",
+        help="DIR/opencode.json (default DIR: current directory)",
+    )
+    where.add_argument("--file", metavar="PATH", help="any opencode.json file")
+    o.add_argument(
+        "--model",
+        action="append",
+        metavar="MODEL",
+        help="model to add, as NAME:model, e.g. ollama:gemma4:26b "
+        "(repeatable; default: every chat model found on the upstreams)",
+    )
+    o.add_argument(
+        "--provider",
+        default="espion",
+        help="provider name in the config (default: %(default)s)",
+    )
+    o.add_argument(
+        "--apply", action="store_true", help="write the file (default: dry run)"
+    )
+    o.set_defaults(run=opencode)
+
+    if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")):
+        argv = ["serve", *argv]
+    args = p.parse_args(argv)
+    args.upstreams = parse_upstreams(p, args.upstream)
+    return args
+
+
+def main() -> None:
+    args = parse_args(sys.argv[1:])
+    sys.exit(args.run(args) or 0)
 
 
 if __name__ == "__main__":
