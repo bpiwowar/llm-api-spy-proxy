@@ -20,37 +20,43 @@ under the hood. The interface and code comments are in French.
 - Each exchange is logged in `journal/` (next to the script):
   `NNN-requete.json` (the raw request), `NNN-requete.md` (the same request as
   readable text) and `NNN-reponse.txt` (the raw response).
-- The proxy adds the API keys itself, so the client never needs to know them. The key
-  of upstream `NAME` is read from `NAME_API_KEY` (e.g. `OPENAI_API_KEY`), or else from
-  opencode's global configuration (`provider.NAME.options.apiKey`, `{env:VAR}` works).
-  Keys are never displayed or logged.
+- The proxy adds the API keys itself, so the client never needs to know them. Keys are
+  never stored, displayed or logged.
 
 ## Usage
 
 Requires [uv](https://docs.astral.sh/uv/). The script declares its own dependencies
-(PEP 723), so there is nothing to install:
+(PEP 723), so there is nothing to install. Run it with `uv run proxy.py`, or without
+cloning with `uv run https://raw.githubusercontent.com/bpiwowar/llm-api-spy-proxy/main/proxy.py`.
+
+First, add the upstream APIs. Each one has a name (the model prefix) and a base URL
+(the part before `/chat/completions`):
 
 ```sh
-uv run proxy.py
-# or, without cloning:
-uv run https://raw.githubusercontent.com/bpiwowar/llm-api-spy-proxy/main/proxy.py
+uv run proxy.py add ollama http://localhost:11434/v1
+uv run proxy.py add openai https://api.openai.com/v1
+uv run proxy.py add albert https://albert.api.etalab.gouv.fr/v1 --key-env MY_ALBERT_KEY
+uv run proxy.py list         # the upstreams, and where each key is found
+uv run proxy.py rm openai
 ```
 
-Upstreams are given as `--upstream NAME=URL`, where `URL` is the API's base URL (the
-part before `/chat/completions`). You can repeat the option:
+Then start the proxy, with no arguments:
 
 ```sh
-uv run proxy.py --upstream openai=https://api.openai.com/v1 \
-                --upstream ollama=http://localhost:11434/v1
+uv run proxy.py              # same as: uv run proxy.py serve
 ```
 
-Without `--upstream`, the defaults are
-`albert=https://albert.api.etalab.gouv.fr/v1` ([Albert](https://albert.api.etalab.gouv.fr),
-the French government's LLM API) and `ollama=http://localhost:11434/v1`.
+`serve` also takes `--port N` (default `8765`) and `--no-browser` (do not open the UI).
 Requests other than chat completions (e.g. `GET /v1/models`) go to the first upstream.
 
-Other options of `serve` (the default command): `--port N` (default `8765`) and
-`--no-browser` (do not open the UI).
+The API key of upstream `NAME` is read, in this order, from:
+
+1. the environment variable given with `add --key-env VAR`;
+2. `NAME_API_KEY` (e.g. `OPENAI_API_KEY`);
+3. opencode's global configuration, `provider.NAME.options.apiKey` (`{env:VAR}` works).
+
+Upstreams are saved in `~/.config/llm-api-spy-proxy/config.json`. Every command takes
+`--config PATH` to use another file, for instance one per project.
 
 ## Setting up opencode
 
@@ -73,7 +79,8 @@ pick models yourself:
 uv run proxy.py opencode --project --model ollama:gemma4:26b --model albert:gpt-oss-120b
 ```
 
-Give it the same `--upstream` and `--port` options as the proxy. The resulting provider
+It uses the same upstreams as the proxy (and the same `--config`); give it the same
+`--port` if you changed it. The resulting provider
 looks like this:
 
 ```json

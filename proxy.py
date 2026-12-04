@@ -7,7 +7,7 @@
 
 Un seul serveur, sur http://localhost:8765 :
 - /v1/… : le proxy, vers n'importe quelle API compatible OpenAI. Les API en amont sont
-  nommées (--upstream NOM=URL) et choisies par le préfixe du nom du modèle :
+  nommées (./proxy.py add NOM URL) et choisies par le préfixe du nom du modèle :
   « albert:gpt-oss-120b » va à l'API « albert », « ollama:gemma4:26b » à « ollama »
   (le préfixe est retiré avant l'envoi) ;
 - / : l'interface, dans le navigateur. À gauche la liste des requêtes ; à droite, pour
@@ -16,14 +16,17 @@ Un seul serveur, sur http://localhost:8765 :
 
 Journal : journal/NNN-requete.json et .md (requête), NNN-reponse.txt (réponse brute).
 
-La clé d'API de l'amont NOM est prise dans NOM_API_KEY (ex. ALBERT_API_KEY), sinon dans
-la configuration globale d'opencode (provider.NOM.options.apiKey), et ajoutée aux
-requêtes : le client n'a pas besoin de la connaître. Elle n'est jamais affichée ni
-enregistrée.
+Les amonts sont enregistrés dans ~/.config/llm-api-spy-proxy/config.json (ou --config).
+La clé d'API de l'amont NOM est prise dans la variable donnée par « add --key-env »,
+sinon NOM_API_KEY (ex. OPENAI_API_KEY), sinon dans la configuration globale d'opencode
+(provider.NOM.options.apiKey), et ajoutée aux requêtes : le client n'a pas besoin de la
+connaître. Elle n'est jamais affichée ni enregistrée.
 
 Usage :
-    ./proxy.py
-    ./proxy.py --upstream openai=https://api.openai.com/v1 --upstream ollama=http://localhost:11434/v1
+    ./proxy.py add ollama http://localhost:11434/v1
+    ./proxy.py add openai https://api.openai.com/v1
+    ./proxy.py list
+    ./proxy.py                            # lance le proxy (= ./proxy.py serve)
     ./proxy.py opencode --global          # montre la config opencode à ajouter
     ./proxy.py opencode --global --apply  # et l'écrit
 """
@@ -741,24 +744,114 @@ def page() -> None:
 # ---------------------------------------------------------------- démarrage
 
 
-def cle(nom: str) -> str:
-    """NOM_API_KEY, ou la clé du fournisseur NOM dans la configuration d'opencode."""
-    var = re.sub(r"\W", "_", nom).upper() + "_API_KEY"
+def cle(nom: str, amont: dict) -> tuple[str, str]:
+    """La clé d'un amont, et d'où elle vient (pour « list »).
+
+    Dans l'ordre : la variable d'environnement donnée par « add --key-env », sinon
+    NOM_API_KEY, sinon la clé du fournisseur NOM dans la configuration d'opencode.
+    """
+    var = amont.get("key_env") or re.sub(r"\W", "_", nom).upper() + "_API_KEY"
     if os.environ.get(var):
-        return os.environ[var]
+        return os.environ[var], f"${var}"
     try:
         conf = json.loads(opencode_global_config().read_text())
         valeur = conf["provider"][nom]["options"]["apiKey"]
     except (OSError, ValueError, KeyError, TypeError):
-        return ""
+        return "", f"none (${var} not set)"
     if m := re.fullmatch(r"\{env:(\w+)\}", valeur):
-        return os.environ.get(m[1], "")
-    return valeur
+        return os.environ.get(m[1], ""), f"${m[1]} (from opencode config)"
+    return valeur, "opencode config"
 
 
 def opencode_global_config() -> Path:
-    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return base / "opencode" / "opencode.json"
+    return config_home() / "opencode" / "opencode.json"
+
+
+def config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+
+
+# ---------------------------------------------------------------- upstreams config
+# {"upstreams": {"NAME": {"url": "https://…/v1", "key_env": "VAR" (optional)}}}
+
+
+def config_path(args: argparse.Namespace) -> Path:
+    if args.config:
+        return Path(args.config).expanduser()
+    return config_home() / "llm-api-spy-proxy" / "config.json"
+
+
+def load_upstreams(args: argparse.Namespace) -> dict[str, dict]:
+    path = config_path(args)
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text()).get("upstreams", {})
+
+
+def save_upstreams(args: argparse.Namespace, upstreams: dict[str, dict]) -> None:
+    path = config_path(args)
+    config = json.loads(path.read_text()) if path.exists() else {}
+    config["upstreams"] = upstreams
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+
+
+def needs_upstreams(args: argparse.Namespace) -> dict[str, dict] | None:
+    """The configured upstreams, or None (with a message) when there are none."""
+    upstreams = load_upstreams(args)
+    if not upstreams:
+        sys.stderr.write(
+            f"No upstream API in {config_path(args)}. Add one first, e.g.\n"
+            "  proxy.py add ollama http://localhost:11434/v1\n"
+            "  proxy.py add openai https://api.openai.com/v1\n"
+        )
+        return None
+    return upstreams
+
+
+def add(args: argparse.Namespace) -> int:
+    if ":" in args.name or not args.name:
+        sys.stderr.write("The name cannot contain ':' (it is the model prefix).\n")
+        return 1
+    upstreams = load_upstreams(args)
+    action = "Updated" if args.name in upstreams else "Added"
+    upstreams[args.name] = {"url": args.url.rstrip("/")}
+    if args.key_env:
+        upstreams[args.name]["key_env"] = args.key_env
+    save_upstreams(args, upstreams)
+    _, source = cle(args.name, upstreams[args.name])
+    sys.stdout.write(
+        f"{action} {args.name} -> {upstreams[args.name]['url']} "
+        f"in {config_path(args)} (key: {source})\n"
+    )
+    return 0
+
+
+def rm(args: argparse.Namespace) -> int:
+    upstreams = load_upstreams(args)
+    missing = [n for n in args.names if n not in upstreams]
+    if missing:
+        sys.stderr.write(f"Unknown upstream(s): {', '.join(missing)}\n")
+        return 1
+    for name in args.names:
+        del upstreams[name]
+    save_upstreams(args, upstreams)
+    sys.stdout.write(f"Removed {', '.join(args.names)} from {config_path(args)}\n")
+    return 0
+
+
+def list_(args: argparse.Namespace) -> int:
+    upstreams = load_upstreams(args)
+    sys.stdout.write(f"# {config_path(args)}\n")
+    if not upstreams:
+        sys.stdout.write("(no upstream: see 'proxy.py add -h')\n")
+    for name, amont in upstreams.items():
+        _, source = cle(name, amont)
+        sys.stdout.write(f"{name}\t{amont['url']}\tkey: {source}\n")
+    return 0
+
+
+# ---------------------------------------------------------------- serve
 
 
 async def ouvre_session() -> None:
@@ -771,9 +864,16 @@ async def ferme_session() -> None:
     await espion.client.close()
 
 
-def serve(args: argparse.Namespace) -> None:
+def serve(args: argparse.Namespace) -> int:
     global espion
-    espion = Espion(args.upstreams, args.port, {n: cle(n) for n in args.upstreams})
+    upstreams = needs_upstreams(args)
+    if upstreams is None:
+        return 1
+    espion = Espion(
+        {n: a["url"] for n, a in upstreams.items()},
+        args.port,
+        {n: cle(n, a)[0] for n, a in upstreams.items()},
+    )
     app.on_startup(ouvre_session)
     app.on_shutdown(ferme_session)
     ui.run(
@@ -787,6 +887,7 @@ def serve(args: argparse.Namespace) -> None:
         # pas de compression : le proxy doit relayer chaque morceau tout de suite
         gzip_middleware_factory=None,
     )
+    return 0
 
 
 # ---------------------------------------------------------------- opencode config
@@ -804,14 +905,14 @@ def get_json(url: str, key: str = "") -> dict:
         return json.load(r)
 
 
-def discover_models(upstreams: dict[str, str]) -> list[str]:
+def discover_models(upstreams: dict[str, dict]) -> list[str]:
     """Chat models of every upstream (GET /models), with their prefix."""
     models = []
-    for name, url in upstreams.items():
+    for name, amont in upstreams.items():
         try:
-            data = get_json(url + "/models", cle(name))
+            data = get_json(amont["url"] + "/models", cle(name, amont)[0])
         except (OSError, ValueError) as err:
-            sys.stderr.write(f"{name} ({url}) not reachable, skipped: {err}\n")
+            sys.stderr.write(f"{name} ({amont['url']}) not reachable, skipped: {err}\n")
             continue
         models += [
             f"{name}:{m['id']}"
@@ -832,6 +933,9 @@ def opencode_config_path(args: argparse.Namespace) -> Path:
 
 def opencode(args: argparse.Namespace) -> int:
     """Add (or update) a provider that goes through the proxy in an opencode config."""
+    upstreams = needs_upstreams(args)
+    if upstreams is None:
+        return 1
     path = opencode_config_path(args)
     before = path.read_text() if path.exists() else ""
     try:
@@ -843,13 +947,13 @@ def opencode(args: argparse.Namespace) -> int:
         )
         return 1
 
-    models = args.model or discover_models(args.upstreams)
+    models = args.model or discover_models(upstreams)
     if not models:
         sys.stderr.write("No model to add: give some with --model.\n")
         return 1
-    bad = [m for m in models if m.partition(":")[0] not in args.upstreams]
+    bad = [m for m in models if m.partition(":")[0] not in upstreams]
     if bad:
-        prefixes = ", ".join(f"{n}:" for n in args.upstreams)
+        prefixes = ", ".join(f"{n}:" for n in upstreams)
         sys.stderr.write(f"Models must start with {prefixes}; got {bad}\n")
         return 1
 
@@ -891,38 +995,19 @@ def opencode(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- command line
 
-COMMANDS = ("serve", "opencode")
-DEFAULT_UPSTREAMS = {
-    "albert": "https://albert.api.etalab.gouv.fr/v1",
-    "ollama": "http://localhost:11434/v1",
-}
-
-
-def parse_upstreams(p: argparse.ArgumentParser, values: list[str] | None) -> dict:
-    if not values:
-        return dict(DEFAULT_UPSTREAMS)
-    upstreams = {}
-    for v in values:
-        name, sep, url = v.partition("=")
-        if not sep or not name or ":" in name or not url:
-            p.error(f"--upstream {v}: expected NAME=URL")
-        upstreams[name] = url.rstrip("/")
-    return upstreams
+COMMANDS = ("serve", "add", "list", "rm", "opencode")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    upstreams = argparse.ArgumentParser(add_help=False)
-    upstreams.add_argument(
-        "--upstream",
-        action="append",
-        metavar="NAME=URL",
-        help="an OpenAI-compatible API, used for models named NAME:model; URL is "
-        "its base URL, ending with /v1 or similar (repeatable; default: "
-        + " ".join(f"{n}={u}" for n, u in DEFAULT_UPSTREAMS.items())
-        + "). Its API key is read from NAME_API_KEY, or from opencode's global "
-        "config (provider.NAME.options.apiKey).",
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config",
+        metavar="PATH",
+        help="the proxy's config file, which lists the upstream APIs "
+        "(default: ~/.config/llm-api-spy-proxy/config.json)",
     )
-    upstreams.add_argument(
+    port = argparse.ArgumentParser(add_help=False)
+    port.add_argument(
         "--port",
         type=int,
         default=8765,
@@ -930,22 +1015,52 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
 
     p = argparse.ArgumentParser(
-        description="Spy proxy for LLM APIs: shows what an agent sends to the model.",
+        description="Spy proxy for OpenAI-compatible LLM APIs: shows what an agent "
+        "sends to the model. Upstream APIs are added with 'add'; a model named "
+        "NAME:model goes to the upstream NAME.",
         epilog="Without a command, runs 'serve'.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser(
-        "serve", parents=[upstreams], help="run the proxy and its web UI (default)"
+        "serve", parents=[common, port], help="run the proxy and its web UI (default)"
     )
     s.add_argument(
         "--no-browser", action="store_true", help="do not open the UI in a browser"
     )
     s.set_defaults(run=serve)
 
+    a = sub.add_parser(
+        "add",
+        parents=[common],
+        help="add (or update) an upstream API",
+        description="Add (or update) an OpenAI-compatible upstream API. Models "
+        "named NAME:model go to it. Its API key is read from the variable given "
+        "with --key-env, else from NAME_API_KEY, else from opencode's global "
+        "config (provider.NAME.options.apiKey). Keys are never stored.",
+    )
+    a.add_argument("name", metavar="NAME", help="e.g. openai, ollama")
+    a.add_argument(
+        "url",
+        metavar="URL",
+        help="base URL, the part before /chat/completions "
+        "(e.g. https://api.openai.com/v1, http://localhost:11434/v1)",
+    )
+    a.add_argument("--key-env", metavar="VAR", help="variable holding the API key")
+    a.set_defaults(run=add)
+
+    ls = sub.add_parser(
+        "list", parents=[common], help="list the upstream APIs and their keys"
+    )
+    ls.set_defaults(run=list_)
+
+    r = sub.add_parser("rm", parents=[common], help="remove upstream APIs")
+    r.add_argument("names", nargs="+", metavar="NAME")
+    r.set_defaults(run=rm)
+
     o = sub.add_parser(
         "opencode",
-        parents=[upstreams],
+        parents=[common, port],
         help="add a provider going through the proxy to an opencode config",
         description="Add a provider going through the proxy to an opencode "
         "configuration. Shows the change only (dry run) unless --apply is given.",
@@ -984,14 +1099,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")):
         argv = ["serve", *argv]
-    args = p.parse_args(argv)
-    args.upstreams = parse_upstreams(p, args.upstream)
-    return args
+    return p.parse_args(argv)
 
 
 def main() -> None:
     args = parse_args(sys.argv[1:])
-    sys.exit(args.run(args) or 0)
+    sys.exit(args.run(args))
 
 
 if __name__ == "__main__":
