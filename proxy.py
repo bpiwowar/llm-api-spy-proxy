@@ -905,6 +905,20 @@ def get_json(url: str, key: str = "") -> dict:
         return json.load(r)
 
 
+def ollama_capabilities(url: str) -> dict[str, list[str]] | None:
+    """Model capabilities from Ollama's own API (/api/tags), if the upstream is Ollama.
+
+    Ollama's OpenAI-compatible /v1/models does not tell chat models from embedding
+    models, but /api/tags does (capabilities: completion, tools, embedding…).
+    """
+    root = url.removesuffix("/v1")
+    try:
+        tags = get_json(root + "/api/tags")
+        return {m["name"]: m["capabilities"] for m in tags["models"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def discover_models(upstreams: dict[str, dict]) -> list[str]:
     """Chat models of every upstream (GET /models), with their prefix."""
     models = []
@@ -914,12 +928,21 @@ def discover_models(upstreams: dict[str, dict]) -> list[str]:
         except (OSError, ValueError) as err:
             sys.stderr.write(f"{name} ({amont['url']}) not reachable, skipped: {err}\n")
             continue
-        models += [
-            f"{name}:{m['id']}"
-            for m in data.get("data", [])
-            # some APIs (e.g. Albert) also list embedding, audio… models
-            if m.get("type", "text-generation") in CHAT_TYPES
-        ]
+        ollama = ollama_capabilities(amont["url"])
+        for m in data.get("data", []):
+            if ollama is not None and m["id"] in ollama:
+                capabilities = ollama[m["id"]]
+                if "completion" not in capabilities:
+                    continue
+                if "tools" not in capabilities:
+                    sys.stderr.write(
+                        f"Note: {name}:{m['id']} cannot call tools "
+                        "(agents will not be able to use it fully)\n"
+                    )
+            # some APIs (e.g. Albert) give a type, and list embedding, audio… models
+            elif m.get("type", "text-generation") not in CHAT_TYPES:
+                continue
+            models.append(f"{name}:{m['id']}")
     return models
 
 

@@ -71,9 +71,11 @@ uv run proxy.py opencode --file path/to/opencode.json
 uv run proxy.py opencode --global --apply         # write it
 ```
 
-Without `--model`, it adds every chat model the upstreams list (`GET /models`). Some
-APIs, such as Ollama, do not tell chat models from embedding models, so you may want to
-pick models yourself:
+Without `--model`, it adds every chat model the upstreams list (`GET /models`).
+Embedding and other non-chat models are left out when the API says which is which: from
+the model `type` (e.g. Albert), or from Ollama's own `/api/tags`, which gives each
+model's capabilities. For Ollama, it also warns about models that cannot call tools.
+You can also pick the models yourself:
 
 ```sh
 uv run proxy.py opencode --project --model ollama:gemma4:26b --model albert:gpt-oss-120b
