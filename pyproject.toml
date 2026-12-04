@@ -1,0 +1,12 @@
+# Tooling configuration only: proxy.py is a standalone uv script
+# (its dependencies are declared in its PEP 723 header).
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "C90", "T20"]
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25
