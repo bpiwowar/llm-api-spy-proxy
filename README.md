@@ -1,8 +1,8 @@
 # LLM API spy proxy
 
 A small proxy that sits between a coding agent (or any OpenAI-compatible client) and
-OpenAI-compatible LLM APIs, and shows **exactly what is sent to the model**: system prompt, messages, tool
-definitions, tool calls. It also shows what the model sends back, as it streams in.
+OpenAI-compatible LLM APIs. It shows **exactly what is sent to the model**: system
+prompt, messages, tool definitions, tool calls. It also shows what the model sends back, as it streams in.
 
 It was written to teach how coding agents such as [opencode](https://opencode.ai) work
 under the hood. The interface and code comments are in French.
